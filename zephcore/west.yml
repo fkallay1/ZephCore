@@ -6,7 +6,7 @@ manifest:
   projects:
     - name: zephyr
       remote: zephyrproject-rtos
-      revision: b70dbaf045e06ee721316987df71c35d5a718693
+      revision: add26c03d61f469481fefca6256da82a3aff831a
       import: true
 
   self:

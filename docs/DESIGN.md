@@ -46,7 +46,7 @@ flowchart LR
     App["MeshCore phone / desktop app"]
     Admin["Operator<br/>(serial CLI / remote admin)"]
     Broker["MQTT broker<br/>(observer / uplink)"]
-    Flasher["Flasher / updater<br/>(UF2, esptool, WiFi OTA, web flasher)"]
+    Flasher["Flasher / updater<br/>(UF2, esptool, WiFi OTA, BLE OTA, web flasher)"]
     HW["GNSS, sensors, RTC,<br/>display, buttons"]
 
     Mesh <-- "MeshCore wire protocol v1" --> FW
@@ -63,7 +63,7 @@ flowchart LR
 | Phone / desktop app | Companion binary protocol (opcodes, push codes), CayenneLPP telemetry | Upstream is authoritative; ZephCore additions only in unused code space. Telemetry layout as upstream (battery, MCU temperature and GPS on channel 1, one channel per sensor from 2). |
 | Operator | Text CLI | Upstream command names, semantics and reply texts are authoritative; additions documented. |
 | MQTT broker | MeshCore JSON | Matches community ingest. |
-| Flasher | UF2 / MCUboot image / merged `.bin` / WiFi OTA | Per platform ([ADR 0001](adr/0001-esp32-boot-and-flash-layout.md), [0002](adr/0002-esp32s3-native-usb-companion.md)). |
+| Flasher | UF2 / MCUboot image / merged `.bin` / WiFi OTA / MCUmgr over BLE | Per platform ([ADR 0001](adr/0001-esp32-boot-and-flash-layout.md), [0002](adr/0002-esp32s3-native-usb-companion.md), [0011](adr/0011-esp32-companion-ble-ota.md)). |
 
 ---
 
@@ -76,12 +76,13 @@ A **role** is a firmware personality chosen at build time. Exactly one role per 
 | Companion | Phone-paired chat node: contacts, channels, offline queue | App (BLE/USB/TCP/UART) | `examples/companion_radio` | `/lfs` (+ `/ext`) |
 | Repeater | Autonomous relay: ACL, regions, neighbours, admin CLI | Operator | `examples/simple_repeater` | `/lfs/repeater/` |
 | Room server | Store-and-forward board, per-client sync cursor | Operator + logged-in clients | `examples/simple_room_server` | `/lfs/repeater/` |
+| Forwarder | Two radios (`lora0`, `lora1`), one node: forwards between two networks by `fwd` rules, never repeats on either (ADR 0015) | Operator | none (ZephCore-only; replaces a host running meshcore-forwarder) | `/lfs/repeater/` |
 | Observer | Listen-only; publishes packets to MQTT (ESP32) | Broker | none (ZephCore-only) | `/lfs/repeater/` |
 | KISS modem | Raw packets, radio and identity services for a host | Host program (KISS) | `examples/kiss_modem` | `/lfs/repeater/` (identity) |
 
 Roles share the mesh core; they differ in policy. **Switching between the companion and a server role formats the
-volume** (the identity is lost unless exported first); repeater, room server, observer and KISS modem share one
-layout.
+volume** (the identity is lost unless exported first); repeater, room server, forwarder, observer and KISS modem
+share one layout.
 
 ---
 
@@ -110,15 +111,16 @@ flowchart LR
 | Radio | SX126x family (default), LR1110, LR2021, SX127x | devicetree / board conf |
 | Role | companion (default), repeater, room server, observer, KISS modem | user `EXTRA_CONF_FILE` |
 | UI | none, button UI, joystick/keypad UI (companion) | board Kconfig select |
-| Features | debug, WiFi companion, WiFi OTA, uplink, packet logging, PM | user confs; some auto-added |
+| Features | debug, WiFi companion, WiFi OTA, BLE OTA, uplink, packet logging, PM | user confs; some auto-added |
 
 The board list is one manifest per board (`zephcore.yml`), read by `build.sh`, the provider catalog and
 `docs/supported_boards.md`.
 
 **Rules**
 - R4.1 A board directory declares hardware only (pins, peripherals, partitions, identity), never role policy.
-- R4.2 CMake auto-includes a conf only where the combination is otherwise broken (repeater → WiFi OTA on
-  S3/C-series; S3 companion → native USB; WiFi-capable companion → WiFi companion).
+- R4.2 CMake auto-includes a conf only where the combination is otherwise broken, or where a feature is the
+  default on every board that can hold it (repeater → WiFi OTA on S3/C-series; S3 companion → native USB;
+  WiFi-capable companion → WiFi companion; sysbuild companion → BLE OTA unless the board says `ble_ota: false`).
 - R4.3 Later layers override earlier ones, for Kconfig and devicetree alike
   ([ADR 0003](adr/0003-devicetree-overlay-precedence.md)).
 - R4.4 Each upstream Zephyr file has exactly one owning patch in `patches/`.
@@ -184,7 +186,7 @@ flowchart TB
 
 | # | Exception | Status |
 |---|---|---|
-| V2 | `helpers/CommonCLI.cpp` includes the GPS manager, `ZephyrBoard`, WiFi OTA and UI headers (it serves `gps sync`, `start dfu`, `start ota`, display and input rotation). Sensors and GPS settings go through upstream's `SensorManager` since 2026-09-25. | Accepted: the remaining includes serve ZephCore-only commands. |
+| V2 | `helpers/CommonCLI.cpp` includes the GPS manager, `ZephyrBoard`, WiFi and BLE OTA and UI headers (it serves `gps sync`, `start dfu`, `start ota`, display and input rotation). Sensors and GPS settings go through upstream's `SensorManager` since 2026-09-25. | Accepted: the remaining includes serve ZephCore-only commands. |
 | V3 | `helpers/boot_prefs.h` includes the GPS manager (applies GPS prefs at boot, as upstream's `applyGpsPrefs()`). | Accepted. |
 | V4 | The joystick UI calls `CompanionMesh` directly. | **Accepted by decision**: it runs on the main thread, so the calls are safe, and upstream's UITask reads `the_mesh` the same way. One access point (`JoystickUITask::getMesh()`). |
 | V5 | The MQTT adapter included `app/observer_creds.h`. | **Resolved 2026-09-26**: the credentials struct lives in `adapters/mqtt/uplink_creds.h`; the roles keep its persistence. |
@@ -194,14 +196,14 @@ flowchart TB
 | Component | Layer | Responsibility |
 |---|---|---|
 | Dispatcher, Mesh, Packet, PacketManager | L1 | TX/RX state machine, CAD/LBT gate, duty cycle, routing, dedup, adverts; 32-slot static pool |
-| ContentionTracker | L1 (ZephCore) | adaptive flood jitter and reactive backoff ([ADR 0007](adr/0007-adaptive-contention-window.md)) |
+| ContentionTracker | L1 (ZephCore) | contention estimate sizing the LBT slot window ([ADR 0007](adr/0007-adaptive-contention-window.md)) |
 | Identity / Utils | L1 | Ed25519/X25519 keys, AES/HMAC helpers |
 | `LoRaRadio` + per-family ops tables | L3 | one `mesh::Radio` adapter over SX126x / LR11xx / LR20xx / SX127x drivers; RX-busy gate, noise floor, CAD ([ADR 0006](adr/0006-sx126x-rx-duty-cycle-and-busy-gating.md)) |
 | BaseChatMesh, CompanionMesh | L2 / L4 | contacts, channels, messages; companion protocol (one handler per opcode), offline queue, v-contact |
 | RepeaterMesh, RoomServerMesh, ObserverMesh | L4 | forwarding policy, ACL, regions, posts, MQTT |
 | CommonCLI (+ ClientACL, RegionMap, TransportKeyStore) | L2 | the text CLI for every role, in upstream's shape |
 | Companion transports | L3 | BLE, USB/UART, TCP as upstream `BaseSerialInterface`s in one `MultiSerialInterface` (broadcast) |
-| WiFi / MQTT / OTA | L3 | ESP32 networking, uplink, HTTP OTA ([ADR 0009](adr/0009-wifi-companion-boards.md)) |
+| WiFi / MQTT / OTA | L3 | ESP32 networking, uplink, HTTP OTA on repeaters, MCUmgr BLE OTA on companions ([ADR 0009](adr/0009-wifi-companion-boards.md), [0011](adr/0011-esp32-companion-ble-ota.md)) |
 | DataStore (companion, server) | L3 / L4 | identity, `prefs.json` (upstream `ConfigSerializer`), contacts, channels, blobs ([ADR 0008](adr/0008-storage-and-settings-backend.md)) |
 | ZephyrBoard, power-off | L3 | battery (cached), LEDs, reboot, bootloader, `powerOff()`, reset/shutdown reasons, crash record |
 | GPS manager | L3 | main-thread state machine, module power and configuration (three files) |
@@ -292,8 +294,8 @@ it polls external state. Repeater and room server share one loop (`server_main_c
 
 ### 8.2 Time
 - Two clocks: monotonic milliseconds (all protocol timers) and wall-clock RTC (timestamps only).
-- Invariant: wall-clock set paths are **forward-only**, except the GPS fix and `clkreboot`; a backward step mutes
-  a node mesh-wide.
+- Invariant: the wall clock **never goes back**, except at `clkreboot`; a backward step mutes a node mesh-wide.
+  A set to an earlier time, from any source, is slewed at 1/12 (ADR 0013).
 - Sources: GPS / manual set > mesh consensus (`MeshTimeSync`, opt-in) > hardware RTC. Every set also writes the
   hardware RTC when the board has one.
 
@@ -330,6 +332,8 @@ it polls external state. Repeater and room server share one loop (`server_main_c
 - Packet logging (`packet_logging.conf`): upstream's `MESH_PACKET_LOGGING` RAW/RX/TX lines through `printk`, with
   the logging subsystem off so they share the console only with the CLI (R6.5). Every packet is one whole line
   starting at column 0, also while a host is typing commands (bench-verified SF7 BW62.5 to BW500).
+- LBT diagnostic lines (`lbt_logging.conf`, on top of packet logging): one `LBT ...` line per transmit attempt
+  and hold-back, printed the same way, so packet lines stay whole and mctomqtt ignores them.
 - CLI `get`/`stats-*`, `get pwrmgt.bootreason` (reset cause, shutdown reason, and the last fatal error with its pc).
 - Host regression suite (`tests/`, CI with ASan/UBSan) over the production sources.
 
@@ -361,7 +365,8 @@ CayenneLPP encoder rounds where the library truncates); upstream bugs found this
 
 Recorded as ADRs in [adr/](adr/README.md): ESP32 boot and flash layout (0001), S3 native-USB companion (0002),
 overlay precedence (0003), BLE privacy (0004), the Zephyr `main` pin (0005), SX126x duty cycle and RX-busy gating
-(0006), adaptive contention window (0007), storage and settings backend (0008), WiFi companion boards (0009).
+(0006), adaptive contention window (0007), storage and settings backend (0008), WiFi companion boards (0009),
+the forwarder role (0015), the native radios (SX126x, LR11xx, LR20xx) on upstream's shared LoRa operation handling (0016).
 
 Principles recorded in this document rather than as ADRs: the single-threaded mesh (§6.1), the heap-free packet
 path (§8.1), no hardware watchdog (§8.7), forward-only wall clock (§8.2), one owner per patched Zephyr file (R4.4),
